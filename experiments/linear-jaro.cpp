@@ -124,10 +124,60 @@ void correctness(std::mt19937& rng, uint32_t offset)
     }
 }
 
+
+// Mixed element types: keys must follow BlockPatternMatchVector exactly
+// (char as unsigned byte, other types as uint64_t), while transpositions use
+// the C++ comparison. Values straddle 0, 127/128, 255/256 and wrap-around.
+template <typename T>
+std::vector<T> from_pool(const std::vector<int64_t>& pool, size_t len, std::mt19937& rng)
+{
+    std::vector<T> result;
+    result.reserve(len);
+    for (size_t i = 0; i < len; ++i) result.push_back(static_cast<T>(pool[rng() % pool.size()]));
+    return result;
+}
+
+template <typename A, typename B>
+void mixed_pair(const std::vector<int64_t>& pool, std::mt19937& rng)
+{
+    for (size_t p : {size_t(1), size_t(63), size_t(65), size_t(129), size_t(130), size_t(200), size_t(513), size_t(1100)})
+        for (size_t t : {size_t(1), size_t(2), size_t(17), size_t(64), size_t(65), size_t(130), size_t(600), size_t(2300)}) {
+            const auto a = from_pool<A>(pool, p, rng);
+            auto b = from_pool<B>(pool, t, rng);
+            check(a, b);
+            check(b, a);
+            // Shared content: copy a converted, then perturb.
+            std::vector<B> c(a.begin(), a.end());
+            if (!c.empty()) c[rng() % c.size()] = static_cast<B>(pool[rng() % pool.size()]);
+            check(a, c);
+            check(c, a);
+        }
+}
+
+void mixed_correctness(std::mt19937& rng)
+{
+    const std::vector<int64_t> pool = {0, 1, 65, 97, 127, 128, 200, 255, 256, 257, 1000, 0x400, 0xFFFF,
+        0x10000, -1, -2, -128, -129, -256, 0x7FFFFFFF, int64_t(0xFFFFFFFF), int64_t(0x100000000)};
+    const std::vector<int64_t> narrow = {0, 65, 66, 127, 128, 200, 255, -1, -128};
+    mixed_pair<char, char32_t>(pool, rng);
+    mixed_pair<char, unsigned char>(narrow, rng);
+    mixed_pair<signed char, unsigned char>(narrow, rng);
+    mixed_pair<signed char, char32_t>(pool, rng);
+    mixed_pair<signed char, signed char>(narrow, rng);
+    mixed_pair<uint8_t, uint32_t>(pool, rng);
+    mixed_pair<uint8_t, uint16_t>(pool, rng);
+    mixed_pair<uint16_t, uint32_t>(pool, rng);
+    mixed_pair<int16_t, char32_t>(pool, rng);
+    mixed_pair<int16_t, uint64_t>(pool, rng);
+    mixed_pair<int64_t, uint64_t>(pool, rng);
+    mixed_pair<int32_t, wchar_t>(pool, rng);
+}
+
 template <bool Indexed, typename CharT>
 double measure(const std::vector<std::basic_string<CharT>>& a,
                const std::vector<std::basic_string<CharT>>& b,
-               double cutoff, size_t reps, volatile double& sink, size_t wide_threshold = 1024)
+               double cutoff, size_t reps, volatile double& sink,
+               size_t wide_threshold = rd::jaro_position_index_threshold)
 {
     const auto start = std::chrono::steady_clock::now();
     double sum = 0;
@@ -171,7 +221,7 @@ void benchmark(const char* label, std::mt19937& rng, uint32_t offset, size_t alp
                         updated.push_back(measure<true>(a, b, cutoff, reps, sink));
                     }
                     if (sizeof(CharT) > 1) {
-                        forced.push_back(measure<true>(a, b, cutoff, reps, sink, 65));
+                        forced.push_back(measure<true>(a, b, cutoff, reps, sink, 1024));
                         conservative.push_back(measure<true>(a, b, cutoff, reps, sink, 512));
                     }
                 }
@@ -328,6 +378,7 @@ int main(int argc, char**)
     check_shared_cache<char32_t>(rng, 0x400);
     // Wide, high-cardinality, disjoint and sparse matching alphabets.
     correctness<char16_t>(rng, 0x1000);
+    mixed_correctness(rng);
     for (size_t len : {size_t(65), size_t(128), size_t(256), size_t(512), size_t(2048)}) {
         auto a = random_string<char32_t>(len, len * 4, rng, 0x10000);
         auto b = random_string<char32_t>(len, len * 4, rng, 0x10000);
@@ -345,7 +396,7 @@ int main(int argc, char**)
     }
     std::cout << "Exact score comparisons passed: " << comparisons << '\n';
     if (argc > 1) return 0;
-    std::cout << "alphabet,length,distribution,cutoff,bitparallel_ns,indexed_ns,speedup,forced_index_ns,forced_speedup,threshold512_ns,threshold512_speedup\n";
+    std::cout << "alphabet,length,distribution,cutoff,bitparallel_ns,indexed_ns,speedup,threshold1024_ns,threshold1024_speedup,threshold512_ns,threshold512_speedup\n";
     benchmark<char>("ASCII-26", rng, 65, 26);
     benchmark<char>("ASCII-2", rng, 65, 2);
     benchmark<char32_t>("Unicode-128", rng, 0x400, 128);

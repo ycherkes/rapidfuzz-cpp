@@ -24,3 +24,18 @@ Compact uint32_t position links (and head/cursor entries) replace size_t on the 
 ## Fourth experiment
 
 The third run exposed static high-cardinality regressions at 128 and 256 and near-match regressions at 512. Restore a conservative static wide-element threshold of 1024 (on post-prefix lengths), while retaining 128 for cached wide elements because construction is amortized. Add cached UTF-16 and high-cardinality workloads to validate that separate threshold. Byte dispatch remains unchanged. This deliberately avoids a per-call alphabet sampling heuristic until evidence warrants its cost.
+
+## Fifth experiment
+
+Profiling the high-cardinality regression showed that index construction, not matching, dominated: the symbol map grew from eight entries and the cursor vector reallocated per new symbol (about 13 ns per element at length 256 with a 4096-symbol alphabet). The index now reserves the wide-symbol cursors once and uses its own open-addressing map, sized up front for min(length, 1024) symbols, with Fibonacci hashing and linear probing. Construction at that size drops from 3.3 µs to 1.3 µs. With it the index wins across the static length × alphabet grid (`linear-jaro-crossover.cpp static`, alphabets 16–65536, lengths 96–2048; parity at 65), so byte and wider elements share one threshold of 65 and no alphabet heuristic is needed.
+
+Symbols are keyed exactly like BlockPatternMatchVector (char as an unsigned byte, every other integral type as `uint64_t`). The index therefore also serves mixed integral element types, such as a byte pattern against UTF-32 text; transpositions still use the C++ comparison of the original code. The differential test covers mixed pairs straddling 0, 127/128, 255/256 and negative values; a mutation that keys `signed char` like `unsigned char` makes it fail.
+
+Cached scorers no longer keep both structures for long patterns. Patterns of 65–129 elements keep the bit vectors for the single-word path and add the index for multiword comparisons; from 130 elements on, the single-word path is unreachable after `jaro_bounds()`, so only the index is built (bit vectors take 32 bytes per byte element; the index 4 bytes plus 1 KiB). Text element types without integral keys build a temporary BlockPatternMatchVector, as the uncached scorer does. Matching against a shared index no longer copies a vector per call: texts of at most 64 elements (or much shorter than a large cursor set) materialize only the cursors they touch in a small hash table; otherwise cursors are copied to the stack (256 direct plus up to 768 wide), falling back to the heap above that.
+
+The 256 direct cursors stay inline in the index object. Moving them into a heap vector together with the wide cursors cost GCC 5–25% on byte inputs even with fewer instructions; the matching loop also keeps the text length and flag pointers in locals, because `uint64_t` flag stores may alias a `size_t` length and forced reloads.
+
+```sh
+g++ -std=c++11 -O3 -DNDEBUG -march=native -ffp-contract=off -I. experiments/linear-jaro-crossover.cpp -o jaro-crossover
+./jaro-crossover static   # or: cached, all
+```

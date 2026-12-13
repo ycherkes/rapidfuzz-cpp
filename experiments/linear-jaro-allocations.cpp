@@ -123,4 +123,5 @@ int main()
                  "old_requested_bytes,new_requested_bytes\n";
     run<char>("ASCII-26", 65, 26, rng);
     run<char32_t>("Unicode-128", 0x400, 128, rng);
+    run<char32_t>("Unicode-4096", 0x10000, 4096, rng);
 }
