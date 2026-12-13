@@ -244,3 +244,23 @@ TEST_CASE("JaroWinkler at an exact score_cutoff")
         }
     }
 }
+
+TEST_CASE("JaroWinkler position index long wide sequences")
+{
+    for (size_t len : {size_t(127), size_t(128), size_t(129), size_t(1024), size_t(1025), size_t(2048)}) {
+        std::u32string a(len, U'a');
+        std::u32string b(len + 17, U'b');
+        for (size_t i = 0; i < a.size(); ++i)
+            a[i] = static_cast<char32_t>(0x400 + (i * 17) % 131);
+        for (size_t i = 0; i < b.size(); ++i)
+            b[i] = static_cast<char32_t>(0x400 + (i * 19) % 131);
+        const rapidfuzz::CachedJaroWinkler<char32_t> cached(a);
+        const auto copy = cached;
+        for (double cutoff : {0.0, 0.5, 0.95, 1.0}) {
+            const double expected = rapidfuzz_reference::jaro_winkler_similarity(a, b, 0.1, cutoff);
+            REQUIRE_THAT(rapidfuzz::jaro_winkler_similarity(a, b, 0.1, cutoff), WithinAbs(expected, 0.000001));
+            REQUIRE_THAT(cached.similarity(b, cutoff), WithinAbs(expected, 0.000001));
+            REQUIRE_THAT(copy.similarity(b, cutoff), WithinAbs(expected, 0.000001));
+        }
+    }
+}
