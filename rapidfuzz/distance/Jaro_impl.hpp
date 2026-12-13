@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright © 2022-present Max Bachmann */
 
+#include "rapidfuzz/details/JaroPositionIndex.hpp"
 #include "rapidfuzz/details/PatternMatchVector.hpp"
 #include "rapidfuzz/details/common.hpp"
 #include "rapidfuzz/details/distance.hpp"
@@ -282,6 +283,34 @@ static inline FlaggedCharsMultiword flag_similar_characters_block(const BlockPat
     return flagged;
 }
 
+// Only use the position index for equal integral element types. The original
+// bit-parallel path remains the fallback for mixed or unsupported types.
+template <typename InputIt1, typename InputIt2>
+static inline FlaggedCharsMultiword flag_similar_characters_long(const Range<InputIt1>& P,
+                                                                 const Range<InputIt2>& T,
+                                                                 size_t Bound, std::false_type)
+{
+    BlockPatternMatchVector PM(P);
+    return flag_similar_characters_block(PM, P, T, Bound);
+}
+
+template <typename InputIt1, typename InputIt2>
+static inline FlaggedCharsMultiword flag_similar_characters_long(const Range<InputIt1>& P,
+                                                                 const Range<InputIt2>& T,
+                                                                 size_t Bound, std::true_type)
+{
+    // Initial experimental threshold: benchmark before choosing an upstream default.
+    if (P.size() <= 64 || T.size() <= 64)
+        return flag_similar_characters_long(P, T, Bound, std::false_type{});
+
+    FlaggedCharsMultiword flagged;
+    flagged.P_flag.resize(ceil_div(P.size(), 64));
+    flagged.T_flag.resize(ceil_div(T.size(), 64));
+    JaroPositionIndex<typename Range<InputIt1>::value_type> index(P);
+    index.match_once(P.size(), T, Bound, flagged);
+    return flagged;
+}
+
 template <typename InputIt1, typename InputIt2>
 static inline size_t count_transpositions_word(const Range<InputIt1>& P, const Range<InputIt2>& T,
                                                const FlaggedCharsWord& flagged)
@@ -383,8 +412,8 @@ static inline size_t jaro_bounds(Range<InputIt1>& P, Range<InputIt2>& T)
     return Bound;
 }
 
-template <typename InputIt1, typename InputIt2>
-static inline double jaro_similarity(Range<InputIt1> P, Range<InputIt2> T, double score_cutoff)
+template <bool UsePositionIndex, typename InputIt1, typename InputIt2>
+static inline double jaro_similarity_impl(Range<InputIt1> P, Range<InputIt2> T, double score_cutoff)
 {
     size_t P_len = P.size();
     size_t T_len = T.size();
@@ -417,8 +446,12 @@ static inline double jaro_similarity(Range<InputIt1> P, Range<InputIt2> T, doubl
         Transpositions = count_transpositions_word(P, T, flagged);
     }
     else {
-        BlockPatternMatchVector PM(P);
-        auto flagged = flag_similar_characters_block(PM, P, T, Bound);
+        using CharT1 = typename Range<InputIt1>::value_type;
+        using CharT2 = typename Range<InputIt2>::value_type;
+        using UseIndex = std::integral_constant<bool, UsePositionIndex &&
+            std::is_same<CharT1, CharT2>::value && std::is_integral<CharT1>::value &&
+            sizeof(CharT1) <= sizeof(uint64_t)>;
+        auto flagged = flag_similar_characters_long(P, T, Bound, UseIndex{});
         size_t FlaggedChars = count_common_chars(flagged);
         CommonChars += FlaggedChars;
 
@@ -429,6 +462,12 @@ static inline double jaro_similarity(Range<InputIt1> P, Range<InputIt2> T, doubl
 
     double Sim = jaro_calculate_similarity(P_len, T_len, CommonChars, Transpositions);
     return (Sim >= score_cutoff) ? Sim : 0;
+}
+
+template <typename InputIt1, typename InputIt2>
+static inline double jaro_similarity(Range<InputIt1> P, Range<InputIt2> T, double score_cutoff)
+{
+    return jaro_similarity_impl<true>(P, T, score_cutoff);
 }
 
 template <typename InputIt1, typename InputIt2>
