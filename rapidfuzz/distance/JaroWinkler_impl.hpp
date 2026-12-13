@@ -48,8 +48,8 @@ double jaro_winkler_similarity(const Range<InputIt1>& P, const Range<InputIt2>& 
     return (Sim >= score_cutoff) ? Sim : 0;
 }
 
-template <typename InputIt1, typename InputIt2>
-double jaro_winkler_similarity(const BlockPatternMatchVector& PM, const Range<InputIt1>& P,
+template <typename Pattern, typename InputIt1, typename InputIt2>
+double jaro_winkler_similarity(const Pattern& PM, const Range<InputIt1>& P,
                                const Range<InputIt2>& T, double prefix_weight, double score_cutoff)
 {
     size_t P_len = P.size();

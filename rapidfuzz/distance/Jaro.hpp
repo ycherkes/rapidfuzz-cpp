@@ -301,7 +301,7 @@ private:
     }
 
     std::vector<CharT1> s1;
-    detail::BlockPatternMatchVector PM;
+    detail::JaroCachedPattern<CharT1> PM;
 };
 
 #ifdef RAPIDFUZZ_DEDUCTION_GUIDES

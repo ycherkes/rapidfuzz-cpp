@@ -12,13 +12,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Compile C++11 and check under sanitizers
         run: |
-          g++ -std=c++11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie -I. experiments/linear-jaro.cpp -o /tmp/jaro-check
+          g++ -pthread -std=c++11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie -no-pie -I. experiments/linear-jaro.cpp -o /tmp/jaro-check
           /tmp/jaro-check test-only
       - name: Native A/B benchmark
         run: |
           lscpu
           g++ --version
-          g++ -std=c++11 -O3 -DNDEBUG -march=native -ffp-contract=off -I. experiments/linear-jaro.cpp -o /tmp/jaro-bench
+          g++ -pthread -std=c++11 -O3 -DNDEBUG -march=native -ffp-contract=off -I. experiments/linear-jaro.cpp -o /tmp/jaro-bench
           /tmp/jaro-bench | tee jaro-results.csv
       - uses: actions/upload-artifact@v4
         with:

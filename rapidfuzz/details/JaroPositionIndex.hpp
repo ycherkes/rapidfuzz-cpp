@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <limits>
 #include <type_traits>
-#include <unordered_map>
+#include "rapidfuzz/details/GrowingHashmap.hpp"
 #include <vector>
 
 namespace rapidfuzz {
@@ -32,16 +32,20 @@ class JaroPositionIndex {
 
     std::array<size_t, 256> heads;
     std::vector<size_t> next;
-    std::unordered_map<CharT, size_t> other_ids;
+    GrowingHashmap<uint64_t, size_t> other_ids;
     std::vector<size_t> other_heads;
 
     size_t& get_or_add(CharT ch)
     {
         const uint64_t id = symbol(ch);
         if (id < heads.size()) return heads[static_cast<size_t>(id)];
-        const auto result = other_ids.emplace(ch, other_heads.size());
-        if (result.second) other_heads.push_back(missing());
-        return other_heads[result.first->second];
+        // Zero is the empty-slot sentinel in GrowingHashmap.
+        size_t& mapped = other_ids[id];
+        if (!mapped) {
+            other_heads.push_back(missing());
+            mapped = other_heads.size();
+        }
+        return other_heads[mapped - 1];
     }
 
     template <typename RangeT, typename Flags>
@@ -57,9 +61,9 @@ class JaroPositionIndex {
                 cursor = &cursors[static_cast<size_t>(id)];
             }
             else {
-                const auto it = other_ids.find(ch);
-                if (it == other_ids.end()) continue;
-                cursor = &other_cursors[it->second];
+                const size_t mapped = other_ids.get(id);
+                if (!mapped) continue;
+                cursor = &other_cursors[mapped - 1];
             }
 
             size_t pos = *cursor;
@@ -97,7 +101,7 @@ public:
         match_impl(heads, other_heads, pattern_size, text, bound, flagged);
     }
 
-    // Reusable prototype for future cached integration; private cursor copies
+    // Reusable index; private cursor copies
     // keep the index immutable and safe to share between threads.
     template <typename RangeT, typename Flags>
     void match(size_t pattern_size, const RangeT& text, size_t bound, Flags& flagged) const

@@ -13,6 +13,8 @@
 #include <random>
 #include <string>
 #include <vector>
+#include <thread>
+#include <atomic>
 
 namespace rd = rapidfuzz::detail;
 
@@ -44,6 +46,10 @@ void check(const S1& a, const S2& b)
 {
     const double expected = score<false>(a, b);
     const double expected_winkler = baseline_winkler(a, b);
+    using CharT = typename S1::value_type;
+    const rd::BlockPatternMatchVector baseline_cache(rd::make_range(a));
+    const rapidfuzz::CachedJaro<CharT> cached(a);
+    const rapidfuzz::CachedJaroWinkler<CharT> cached_winkler(a);
     // Compare exact output, including cutoff boundaries. Don't hide mismatches
     // in an aggregate sum or a tolerance.
     const double cutoffs[] = {0.0, 0.5, 0.8, 0.95, 1.0, expected,
@@ -64,7 +70,21 @@ void check(const S1& a, const S2& b)
                       << ref_w << " vs " << actual_w << "\n";
             std::exit(1);
         }
-        comparisons += 2;
+        const double cached_ref = rd::jaro_similarity(baseline_cache, rd::make_range(a),
+                                                      rd::make_range(b), cutoff);
+        const double cached_w_ref = rd::jaro_winkler_similarity(baseline_cache, rd::make_range(a),
+                                                                rd::make_range(b), 0.1, cutoff);
+        if (cached_ref != cached.similarity(b, cutoff) ||
+            cached_w_ref != cached_winkler.similarity(b, cutoff)) {
+            std::cerr << "Cached mismatch: " << a.size() << "," << b.size()
+                      << " cutoff " << std::setprecision(17) << cutoff << "\n";
+            std::exit(1);
+        }
+        if (ref != rd::jaro_similarity_impl<true>(rd::make_range(a), rd::make_range(b), cutoff, 65)) {
+            std::cerr << "Forced position-index mismatch\n";
+            std::exit(1);
+        }
+        comparisons += 5;
     }
 }
 
@@ -107,13 +127,13 @@ void correctness(std::mt19937& rng, uint32_t offset)
 template <bool Indexed, typename CharT>
 double measure(const std::vector<std::basic_string<CharT>>& a,
                const std::vector<std::basic_string<CharT>>& b,
-               double cutoff, size_t reps, volatile double& sink)
+               double cutoff, size_t reps, volatile double& sink, size_t wide_threshold = 512)
 {
     const auto start = std::chrono::steady_clock::now();
     double sum = 0;
     for (size_t k = 0; k < reps; ++k)
         for (size_t i = 0; i < a.size(); ++i)
-            sum += score<Indexed>(a[i], b[i], cutoff);
+            sum += rd::jaro_similarity_impl<Indexed>(rd::make_range(a[i]), rd::make_range(b[i]), cutoff, wide_threshold);
     sink = sink + sum;
     return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count()
         / static_cast<double>(reps * a.size());
@@ -140,7 +160,7 @@ void benchmark(const char* label, std::mt19937& rng, uint32_t offset, size_t alp
                 size_t reps = std::max(size_t(1), size_t(100000) / (len * a.size()));
                 measure<false>(a, b, cutoff, reps, sink);
                 measure<true>(a, b, cutoff, reps, sink);
-                std::vector<double> old, updated;
+                std::vector<double> old, updated, forced;
                 for (int trial = 0; trial < 7; ++trial) {
                     if (trial % 2) {
                         updated.push_back(measure<true>(a, b, cutoff, reps, sink));
@@ -150,16 +170,109 @@ void benchmark(const char* label, std::mt19937& rng, uint32_t offset, size_t alp
                         old.push_back(measure<false>(a, b, cutoff, reps, sink));
                         updated.push_back(measure<true>(a, b, cutoff, reps, sink));
                     }
+                    if (sizeof(CharT) > 1)
+                        forced.push_back(measure<true>(a, b, cutoff, reps, sink, 65));
                 }
                 std::sort(old.begin(), old.end());
                 std::sort(updated.begin(), updated.end());
                 std::cout << label << ',' << len << ',' << (near ? "near" : "random")
                           << ',' << cutoff << ',' << old[3] << ',' << updated[3]
-                          << ',' << old[3] / updated[3] << '\n';
+                          << ',' << old[3] / updated[3];
+                if (!forced.empty()) {
+                    std::sort(forced.begin(), forced.end());
+                    std::cout << ',' << forced[3] << ',' << old[3] / forced[3];
+                } else std::cout << ",,";
+                std::cout << '\n';
             }
         }
     }
     if (sink < 0.0) std::abort();
+}
+
+template <typename CharT, typename Scorer>
+double measure_cached(const Scorer& scorer, const std::vector<std::basic_string<CharT>>& candidates,
+                      double cutoff, size_t reps, volatile double& sink)
+{
+    const auto start = std::chrono::steady_clock::now();
+    double sum = 0;
+    for (size_t k = 0; k < reps; ++k)
+        for (const auto& b : candidates) sum += scorer(b, cutoff);
+    sink = sink + sum;
+    return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count()
+        / static_cast<double>(reps * candidates.size());
+}
+
+template <typename CharT>
+void benchmark_cached(const char* label, std::mt19937& rng, uint32_t offset, size_t alphabet)
+{
+    volatile double sink = 0;
+    for (size_t len : {size_t(64),size_t(65),size_t(128),size_t(256),size_t(512),size_t(1000),size_t(10000)}) {
+        const auto a = random_string<CharT>(len, alphabet, rng, offset);
+        auto P = rd::make_range(a);
+        const rd::BlockPatternMatchVector baseline(P);
+        const rapidfuzz::CachedJaro<CharT> indexed(a);
+        auto old_score = [&](const std::basic_string<CharT>& b, double cutoff) {
+            return rd::jaro_similarity(baseline, P, rd::make_range(b), cutoff);
+        };
+        auto new_score = [&](const std::basic_string<CharT>& b, double cutoff) {
+            return indexed.similarity(b, cutoff);
+        };
+
+        for (int shape = 0; shape < 3; ++shape) {
+            size_t target_len = shape == 0 ? len : shape == 1 ? std::max(size_t(1), len / 8) : len * 4;
+            std::vector<std::basic_string<CharT>> candidates;
+            for (int i = 0; i < 24; ++i)
+                candidates.push_back(random_string<CharT>(target_len, alphabet, rng, offset));
+            for (const auto& b : candidates)
+                if (old_score(b, 0.0) != new_score(b, 0.0)) std::exit(1);
+            size_t reps = std::max(size_t(1), size_t(100000) / (target_len * candidates.size()));
+            for (double cutoff : {0.0, 0.95}) {
+                std::vector<double> old, updated;
+                measure_cached(old_score, candidates, cutoff, reps, sink);
+                measure_cached(new_score, candidates, cutoff, reps, sink);
+                for (int trial = 0; trial < 7; ++trial) {
+                    if (trial % 2) {
+                        updated.push_back(measure_cached(new_score, candidates, cutoff, reps, sink));
+                        old.push_back(measure_cached(old_score, candidates, cutoff, reps, sink));
+                    } else {
+                        old.push_back(measure_cached(old_score, candidates, cutoff, reps, sink));
+                        updated.push_back(measure_cached(new_score, candidates, cutoff, reps, sink));
+                    }
+                }
+                std::sort(old.begin(), old.end());
+                std::sort(updated.begin(), updated.end());
+                std::cout << "cached," << label << ',' << len << ',' << target_len << ',' << cutoff
+                          << ',' << old[3] << ',' << updated[3] << ',' << old[3] / updated[3] << '\n';
+            }
+        }
+    }
+    if (sink < 0.0) std::abort();
+}
+
+template <typename CharT>
+void check_shared_cache(std::mt19937& rng, uint32_t offset)
+{
+    const auto a = random_string<CharT>(1024, 128, rng, offset);
+    std::vector<std::basic_string<CharT>> targets;
+    std::vector<double> expected;
+    const rd::BlockPatternMatchVector bits(rd::make_range(a));
+    for (int i = 0; i < 24; ++i) {
+        targets.push_back(random_string<CharT>(128 + i * 97, 128, rng, offset));
+        expected.push_back(rd::jaro_similarity(bits, rd::make_range(a), rd::make_range(targets.back()), 0.0));
+    }
+    const rapidfuzz::CachedJaro<CharT> cache(a);
+    const auto copy = cache;
+    std::atomic<bool> good(true);
+    auto worker = [&](const rapidfuzz::CachedJaro<CharT>& scorer) {
+        for (int repeat = 0; repeat < 8; ++repeat)
+            for (size_t i = 0; i < targets.size(); ++i)
+                if (scorer.similarity(targets[i]) != expected[i]) good.store(false);
+    };
+    std::thread t1([&] { worker(cache); });
+    std::thread t2([&] { worker(cache); });
+    std::thread t3([&] { worker(copy); });
+    t1.join(); t2.join(); t3.join();
+    if (!good.load()) std::exit(1);
 }
 
 int main(int argc, char**)
@@ -174,10 +287,20 @@ int main(int argc, char**)
     const std::u32string wide(bytes.begin(), bytes.end());
     check(bytes, wide);
     check(wide, bytes);
+    for (size_t p : {size_t(32),size_t(65),size_t(128),size_t(512),size_t(1024)})
+        for (size_t n : {size_t(1),size_t(17),size_t(64),size_t(65),size_t(256),size_t(2048),size_t(4096)}) {
+            check(random_string<char>(p, 26, rng, 65), random_string<char>(n, 26, rng, 65));
+            check(random_string<char32_t>(p, 128, rng, 0x400), random_string<char32_t>(n, 128, rng, 0x400));
+        }
+    check_shared_cache<char>(rng, 0);
+    check_shared_cache<char32_t>(rng, 0x400);
     std::cout << "Exact score comparisons passed: " << comparisons << '\n';
     if (argc > 1) return 0;
-    std::cout << "alphabet,length,distribution,cutoff,bitparallel_ns,indexed_ns,speedup\n";
+    std::cout << "alphabet,length,distribution,cutoff,bitparallel_ns,indexed_ns,speedup,forced_index_ns,forced_speedup\n";
     benchmark<char>("ASCII-26", rng, 65, 26);
     benchmark<char>("ASCII-2", rng, 65, 2);
     benchmark<char32_t>("Unicode-128", rng, 0x400, 128);
+    std::cout << "mode,alphabet,pattern_length,target_length,cutoff,bitparallel_ns,indexed_ns,speedup\n";
+    benchmark_cached<char>("ASCII-26", rng, 65, 26);
+    benchmark_cached<char32_t>("Unicode-128", rng, 0x400, 128);
 }
