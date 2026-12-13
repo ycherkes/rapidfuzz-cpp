@@ -284,22 +284,29 @@ static inline FlaggedCharsMultiword flag_similar_characters_block(const BlockPat
     return flagged;
 }
 
-// Static wide-symbol construction is expensive for high-cardinality inputs.
-// Keep a conservative threshold; cached matching amortizes construction.
-// Compact links reserve UINT32_MAX as the end sentinel.
-template <typename CharT>
-static inline bool jaro_use_position_index(size_t p, size_t t, size_t wide_threshold = 1024)
-{
-    size_t threshold = sizeof(CharT) == 1 ? 65 : wide_threshold;
-    return p >= threshold && t >= threshold &&
-           p < (std::numeric_limits<uint32_t>::max)();
-}
-template <typename CharT>
-struct JaroPositionIndexSupported
-    : std::integral_constant<bool, std::is_integral<CharT>::value && sizeof(CharT) <= sizeof(uint64_t)> {};
+// Below 65 elements the single-word bit-parallel path is used. With a
+// pre-sized symbol map the index is faster from there on for byte and wider
+// elements alike, independent of the alphabet size. The threshold applies to
+// both lengths after prefix and bound trimming. Compact links reserve
+// UINT32_MAX as the end sentinel. (The parameter lets experiments move the
+// wide-element threshold.)
+static constexpr size_t jaro_position_index_threshold = 65;
 
-// Only use the position index for equal integral element types. The original
-// bit-parallel path remains the fallback for mixed or unsupported types.
+template <typename CharT>
+static inline bool jaro_use_position_index(size_t p, size_t t,
+                                           size_t wide_threshold = jaro_position_index_threshold)
+{
+    size_t threshold = sizeof(CharT) == 1 ? jaro_position_index_threshold : wide_threshold;
+    return p >= threshold && t >= threshold && p < (std::numeric_limits<uint32_t>::max)();
+}
+
+// The index keys symbols exactly like BlockPatternMatchVector, so it can
+// replace the bit-parallel flagging for any pair of integral element types.
+template <typename CharT1, typename CharT2>
+struct JaroPositionIndexPair
+    : std::integral_constant<bool, JaroPositionIndexSupported<CharT1>::value &&
+                                       JaroPositionIndexSupported<CharT2>::value> {};
+
 template <typename InputIt1, typename InputIt2>
 static inline FlaggedCharsMultiword flag_similar_characters_long(const Range<InputIt1>& P,
                                                                  const Range<InputIt2>& T,
@@ -436,7 +443,7 @@ static inline size_t jaro_bounds(Range<InputIt1>& P, Range<InputIt2>& T)
 
 template <bool UsePositionIndex, typename InputIt1, typename InputIt2>
 static inline double jaro_similarity_impl(Range<InputIt1> P, Range<InputIt2> T, double score_cutoff,
-                                          size_t wide_threshold = 1024)
+                                          size_t wide_threshold = jaro_position_index_threshold)
 {
     size_t P_len = P.size();
     size_t T_len = T.size();
@@ -469,11 +476,9 @@ static inline double jaro_similarity_impl(Range<InputIt1> P, Range<InputIt2> T, 
         Transpositions = count_transpositions_word(P, T, flagged);
     }
     else {
-        using CharT1 = typename Range<InputIt1>::value_type;
-        using CharT2 = typename Range<InputIt2>::value_type;
-        using UseIndex = std::integral_constant<bool, UsePositionIndex &&
-            std::is_same<CharT1, CharT2>::value && std::is_integral<CharT1>::value &&
-            sizeof(CharT1) <= sizeof(uint64_t)>;
+        using UseIndex = std::integral_constant<
+            bool, UsePositionIndex && JaroPositionIndexPair<typename Range<InputIt1>::value_type,
+                                                            typename Range<InputIt2>::value_type>::value>;
         auto flagged = flag_similar_characters_long(P, T, Bound, UseIndex{}, wide_threshold);
         size_t FlaggedChars = count_common_chars(flagged);
         CommonChars += FlaggedChars;
@@ -540,14 +545,34 @@ static inline double jaro_similarity(const BlockPatternMatchVector& PM, Range<In
     return (Sim >= score_cutoff) ? Sim : 0;
 }
 
-// Preserve the bit-vector cache for short and mixed-type comparisons.
-// Copies share the immutable position index; each match owns its cursors.
+// A cached pattern of at least 65 elements gets the position index, which
+// serves every multiword comparison with an integral text type. The bit
+// vectors are only kept while the single-word path is reachable: after
+// jaro_bounds() the pattern is at least min(P, T + P / 2 - 1) long, so from
+// 130 elements on it never fits one word and the much larger bit-vector cache
+// would be unused.
+static inline bool jaro_cache_position_index(size_t len)
+{
+    return len >= jaro_position_index_threshold && len < (std::numeric_limits<uint32_t>::max)();
+}
+
+static inline bool jaro_cache_bit_vectors(size_t len)
+{
+    return len < 130 || !jaro_cache_position_index(len);
+}
+
 template <typename CharT, bool Supported = JaroPositionIndexSupported<CharT>::value>
 struct JaroCachedPattern {
     BlockPatternMatchVector bits;
 
     template <typename InputIt>
-    explicit JaroCachedPattern(const Range<InputIt>& P) : bits(P) {}
+    explicit JaroCachedPattern(const Range<InputIt>& P) : bits(P)
+    {}
+
+    const BlockPatternMatchVector* word_bits() const noexcept
+    {
+        return &bits;
+    }
 
     template <typename InputIt1, typename InputIt2>
     FlaggedCharsMultiword flag(const Range<InputIt1>& P, const Range<InputIt2>& T, size_t bound) const
@@ -558,36 +583,46 @@ struct JaroCachedPattern {
 
 template <typename CharT>
 struct JaroCachedPattern<CharT, true> {
-    BlockPatternMatchVector bits;
+    // Copies share the immutable index; each match owns its cursors.
     std::shared_ptr<const JaroPositionIndex<CharT>> index;
+    BlockPatternMatchVector bits; // empty when the single-word path is unreachable
 
     template <typename InputIt>
-    explicit JaroCachedPattern(const Range<InputIt>& P) : bits(P)
+    explicit JaroCachedPattern(const Range<InputIt>& P)
+        : index(jaro_cache_position_index(P.size()) ? std::make_shared<const JaroPositionIndex<CharT>>(P, true)
+                                                    : nullptr),
+          bits(jaro_cache_bit_vectors(P.size()) ? P.size() : 0)
     {
-        if (jaro_use_position_index<CharT>(P.size(), P.size(), 128))
-            index = std::make_shared<JaroPositionIndex<CharT>>(P);
+        if (bits.size()) bits.insert(P);
+    }
+
+    const BlockPatternMatchVector* word_bits() const noexcept
+    {
+        return bits.size() ? &bits : nullptr;
     }
 
 private:
     template <typename InputIt1, typename InputIt2>
-    FlaggedCharsMultiword flag_impl(const Range<InputIt1>& P, const Range<InputIt2>& T,
-                                    size_t bound, std::false_type) const
+    FlaggedCharsMultiword flag_impl(const Range<InputIt1>& P, const Range<InputIt2>& T, size_t bound,
+                                    std::false_type) const
     {
-        return flag_similar_characters_block(bits, P, T, bound);
+        if (bits.size()) return flag_similar_characters_block(bits, P, T, bound);
+        // Text elements without integral keys: same result as the uncached scorer.
+        BlockPatternMatchVector PM(P);
+        return flag_similar_characters_block(PM, P, T, bound);
     }
 
     template <typename InputIt1, typename InputIt2>
-    FlaggedCharsMultiword flag_impl(const Range<InputIt1>& P, const Range<InputIt2>& T,
-                                    size_t bound, std::true_type) const
+    FlaggedCharsMultiword flag_impl(const Range<InputIt1>& P, const Range<InputIt2>& T, size_t bound,
+                                    std::true_type) const
     {
-        if (!index || !jaro_use_position_index<CharT>(P.size(), T.size(), 128))
-            return flag_similar_characters_block(bits, P, T, bound);
+        if (!index) return flag_similar_characters_block(bits, P, T, bound);
         return flag_indexed(P, T, bound);
     }
 
     template <typename InputIt1, typename InputIt2>
-    RAPIDFUZZ_NOINLINE FlaggedCharsMultiword flag_indexed(const Range<InputIt1>& P,
-                                                        const Range<InputIt2>& T, size_t bound) const
+    RAPIDFUZZ_NOINLINE FlaggedCharsMultiword flag_indexed(const Range<InputIt1>& P, const Range<InputIt2>& T,
+                                                          size_t bound) const
     {
         FlaggedCharsMultiword flagged;
         flagged.P_flag.resize(ceil_div(P.size(), 64));
@@ -600,8 +635,8 @@ public:
     template <typename InputIt1, typename InputIt2>
     FlaggedCharsMultiword flag(const Range<InputIt1>& P, const Range<InputIt2>& T, size_t bound) const
     {
-        using SameType = std::is_same<CharT, typename Range<InputIt2>::value_type>;
-        return flag_impl(P, T, bound, SameType{});
+        using Supported = JaroPositionIndexSupported<typename Range<InputIt2>::value_type>;
+        return flag_impl(P, T, bound, Supported{});
     }
 };
 
@@ -630,8 +665,8 @@ static inline double jaro_similarity(const JaroCachedPattern<CharT>& PM, Range<I
     if (P.empty() || T.empty()) {
         /* already has correct number of common chars and transpositions */
     }
-    else if (P.size() <= 64 && T.size() <= 64) {
-        auto flagged = flag_similar_characters_word(PM.bits, P, T, Bound);
+    else if (P.size() <= 64 && T.size() <= 64 && PM.word_bits()) {
+        auto flagged = flag_similar_characters_word(*PM.word_bits(), P, T, Bound);
         CommonChars += count_common_chars(flagged);
 
         if (!jaro_common_char_filter(P_len, T_len, CommonChars, score_cutoff)) return 0.0;
