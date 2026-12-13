@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <type_traits>
 #include "rapidfuzz/details/GrowingHashmap.hpp"
 #include <vector>
@@ -22,7 +23,11 @@ namespace detail {
 // retain the original scorer's semantics, rather than narrowing either input.
 template <typename CharT>
 class JaroPositionIndex {
-    static size_t missing() noexcept { return (std::numeric_limits<size_t>::max)(); }
+    // Compact position links halve the index footprint on 64-bit systems.
+    // The caller falls back to the original algorithm if the pattern is too
+    // large to represent; UINT32_MAX is reserved for the end of a chain.
+    using Position = uint32_t;
+    static Position missing() noexcept { return (std::numeric_limits<Position>::max)(); }
 
     static uint64_t symbol(CharT ch) noexcept
     {
@@ -30,49 +35,49 @@ class JaroPositionIndex {
         return sizeof(CharT) == 1 ? static_cast<unsigned char>(ch) : static_cast<uint64_t>(ch);
     }
 
-    std::array<size_t, 256> heads;
-    std::vector<size_t> next;
-    GrowingHashmap<uint64_t, size_t> other_ids;
-    std::vector<size_t> other_heads;
+    std::array<Position, 256> heads;
+    std::unique_ptr<Position[]> next;
+    GrowingHashmap<uint64_t, Position> other_ids;
+    std::vector<Position> other_heads;
 
-    size_t& get_or_add(CharT ch)
+    Position& get_or_add(CharT ch)
     {
         const uint64_t id = symbol(ch);
         if (id < heads.size()) return heads[static_cast<size_t>(id)];
         // Zero is the empty-slot sentinel in GrowingHashmap.
-        size_t& mapped = other_ids[id];
+        Position& mapped = other_ids[id];
         if (!mapped) {
             other_heads.push_back(missing());
-            mapped = other_heads.size();
+            mapped = static_cast<Position>(other_heads.size());
         }
         return other_heads[mapped - 1];
     }
 
     template <typename RangeT, typename Flags>
-    void match_impl(std::array<size_t, 256>& cursors, std::vector<size_t>& other_cursors,
+    void match_impl(std::array<Position, 256>& cursors, std::vector<Position>& other_cursors,
                     size_t pattern_size, const RangeT& text, size_t bound, Flags& flagged) const
     {
         auto iter = text.begin();
         for (size_t j = 0; j < text.size(); ++j, ++iter) {
             const CharT ch = static_cast<CharT>(*iter);
             const uint64_t id = symbol(ch);
-            size_t* cursor;
+            Position* cursor;
             if (id < cursors.size()) {
                 cursor = &cursors[static_cast<size_t>(id)];
             }
             else {
-                const size_t mapped = other_ids.get(id);
+                const Position mapped = other_ids.get(id);
                 if (!mapped) continue;
                 cursor = &other_cursors[mapped - 1];
             }
 
-            size_t pos = *cursor;
+            Position pos = *cursor;
             const size_t lo = j >= bound ? j - bound : 0;
             // Each link is visited at most once as the left window edge advances.
             while (pos != missing() && pos < lo) pos = next[pos];
             // A cached index may cover a suffix trimmed by jaro_bounds().
             // Test the upper edge without overflowing j + bound.
-            if (pos != missing() && pos < pattern_size && (pos <= j || pos - j <= bound)) {
+            if (pos != missing() && pos < pattern_size && (pos <= j || static_cast<size_t>(pos) - j <= bound)) {
                 flagged.P_flag[pos / 64] |= uint64_t(1) << (pos % 64);
                 flagged.T_flag[j / 64] |= uint64_t(1) << (j % 64);
                 pos = next[pos];
@@ -83,14 +88,16 @@ class JaroPositionIndex {
 
 public:
     template <typename RangeP>
-    explicit JaroPositionIndex(const RangeP& pattern) : next(pattern.size())
+    // Every entry is assigned exactly once below. Avoid zero-initializing it
+    // before the reverse pass.
+    explicit JaroPositionIndex(const RangeP& pattern) : next(new Position[pattern.size()])
     {
         heads.fill(missing());
         for (size_t i = pattern.size(); i != 0;) {
             --i;
-            size_t& head = get_or_add(static_cast<CharT>(pattern[i]));
+            Position& head = get_or_add(static_cast<CharT>(pattern[i]));
             next[i] = head;
-            head = i;
+            head = static_cast<Position>(i);
         }
     }
 

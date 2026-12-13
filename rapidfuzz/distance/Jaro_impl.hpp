@@ -284,13 +284,15 @@ static inline FlaggedCharsMultiword flag_similar_characters_block(const BlockPat
     return flagged;
 }
 
-// Conservative provisional thresholds. Force a wider-symbol threshold of 65
-// in the experiment to measure the crossover without the production heuristic.
+// The second experiment found a crossover at 65-128 for wider symbols.
+// Keep 128 as a conservative candidate until the broader alphabet benchmarks
+// have passed. Compact links reserve UINT32_MAX as the end sentinel.
 template <typename CharT>
-static inline bool jaro_use_position_index(size_t p, size_t t, size_t wide_threshold = 512)
+static inline bool jaro_use_position_index(size_t p, size_t t, size_t wide_threshold = 128)
 {
     size_t threshold = sizeof(CharT) == 1 ? 65 : wide_threshold;
-    return p >= threshold && t >= threshold;
+    return p >= threshold && t >= threshold &&
+           p < (std::numeric_limits<uint32_t>::max)();
 }
 template <typename CharT>
 struct JaroPositionIndexSupported
@@ -307,6 +309,20 @@ static inline FlaggedCharsMultiword flag_similar_characters_long(const Range<Inp
     return flag_similar_characters_block(PM, P, T, Bound);
 }
 
+// Keep allocation-heavy matching out of the common short-input and length
+// rejection code paths. Inlining the dispatch is still cheap.
+template <typename InputIt1, typename InputIt2>
+static inline RAPIDFUZZ_NOINLINE FlaggedCharsMultiword
+flag_similar_characters_indexed(const Range<InputIt1>& P, const Range<InputIt2>& T, size_t Bound)
+{
+    FlaggedCharsMultiword flagged;
+    flagged.P_flag.resize(ceil_div(P.size(), 64));
+    flagged.T_flag.resize(ceil_div(T.size(), 64));
+    JaroPositionIndex<typename Range<InputIt1>::value_type> index(P);
+    index.match_once(P.size(), T, Bound, flagged);
+    return flagged;
+}
+
 template <typename InputIt1, typename InputIt2>
 static inline FlaggedCharsMultiword flag_similar_characters_long(const Range<InputIt1>& P,
                                                                  const Range<InputIt2>& T,
@@ -314,13 +330,7 @@ static inline FlaggedCharsMultiword flag_similar_characters_long(const Range<Inp
 {
     if (!jaro_use_position_index<typename Range<InputIt1>::value_type>(P.size(), T.size(), wide_threshold))
         return flag_similar_characters_long(P, T, Bound, std::false_type{}, wide_threshold);
-
-    FlaggedCharsMultiword flagged;
-    flagged.P_flag.resize(ceil_div(P.size(), 64));
-    flagged.T_flag.resize(ceil_div(T.size(), 64));
-    JaroPositionIndex<typename Range<InputIt1>::value_type> index(P);
-    index.match_once(P.size(), T, Bound, flagged);
-    return flagged;
+    return flag_similar_characters_indexed(P, T, Bound);
 }
 
 template <typename InputIt1, typename InputIt2>
@@ -426,7 +436,7 @@ static inline size_t jaro_bounds(Range<InputIt1>& P, Range<InputIt2>& T)
 
 template <bool UsePositionIndex, typename InputIt1, typename InputIt2>
 static inline double jaro_similarity_impl(Range<InputIt1> P, Range<InputIt2> T, double score_cutoff,
-                                          size_t wide_threshold = 512)
+                                          size_t wide_threshold = 128)
 {
     size_t P_len = P.size();
     size_t T_len = T.size();
@@ -572,6 +582,13 @@ private:
     {
         if (!index || !jaro_use_position_index<CharT>(P.size(), T.size()))
             return flag_similar_characters_block(bits, P, T, bound);
+        return flag_indexed(P, T, bound);
+    }
+
+    template <typename InputIt1, typename InputIt2>
+    RAPIDFUZZ_NOINLINE FlaggedCharsMultiword flag_indexed(const Range<InputIt1>& P,
+                                                        const Range<InputIt2>& T, size_t bound) const
+    {
         FlaggedCharsMultiword flagged;
         flagged.P_flag.resize(ceil_div(P.size(), 64));
         flagged.T_flag.resize(ceil_div(T.size(), 64));

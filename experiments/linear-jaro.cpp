@@ -127,7 +127,7 @@ void correctness(std::mt19937& rng, uint32_t offset)
 template <bool Indexed, typename CharT>
 double measure(const std::vector<std::basic_string<CharT>>& a,
                const std::vector<std::basic_string<CharT>>& b,
-               double cutoff, size_t reps, volatile double& sink, size_t wide_threshold = 512)
+               double cutoff, size_t reps, volatile double& sink, size_t wide_threshold = 128)
 {
     const auto start = std::chrono::steady_clock::now();
     double sum = 0;
@@ -160,7 +160,7 @@ void benchmark(const char* label, std::mt19937& rng, uint32_t offset, size_t alp
                 size_t reps = std::max(size_t(1), size_t(100000) / (len * a.size()));
                 measure<false>(a, b, cutoff, reps, sink);
                 measure<true>(a, b, cutoff, reps, sink);
-                std::vector<double> old, updated, forced;
+                std::vector<double> old, updated, forced, conservative;
                 for (int trial = 0; trial < 7; ++trial) {
                     if (trial % 2) {
                         updated.push_back(measure<true>(a, b, cutoff, reps, sink));
@@ -170,8 +170,10 @@ void benchmark(const char* label, std::mt19937& rng, uint32_t offset, size_t alp
                         old.push_back(measure<false>(a, b, cutoff, reps, sink));
                         updated.push_back(measure<true>(a, b, cutoff, reps, sink));
                     }
-                    if (sizeof(CharT) > 1)
+                    if (sizeof(CharT) > 1) {
                         forced.push_back(measure<true>(a, b, cutoff, reps, sink, 65));
+                        conservative.push_back(measure<true>(a, b, cutoff, reps, sink, 512));
+                    }
                 }
                 std::sort(old.begin(), old.end());
                 std::sort(updated.begin(), updated.end());
@@ -180,8 +182,10 @@ void benchmark(const char* label, std::mt19937& rng, uint32_t offset, size_t alp
                           << ',' << old[3] / updated[3];
                 if (!forced.empty()) {
                     std::sort(forced.begin(), forced.end());
-                    std::cout << ',' << forced[3] << ',' << old[3] / forced[3];
-                } else std::cout << ",,";
+                    std::sort(conservative.begin(), conservative.end());
+                    std::cout << ',' << forced[3] << ',' << old[3] / forced[3]
+                              << ',' << conservative[3] << ',' << old[3] / conservative[3];
+                } else std::cout << ",,,,";
                 std::cout << '\n';
             }
         }
@@ -225,8 +229,10 @@ void benchmark_cached(const char* label, std::mt19937& rng, uint32_t offset, siz
                 candidates.push_back(random_string<CharT>(target_len, alphabet, rng, offset));
             for (const auto& b : candidates)
                 if (old_score(b, 0.0) != new_score(b, 0.0)) std::exit(1);
-            size_t reps = std::max(size_t(1), size_t(100000) / (target_len * candidates.size()));
             for (double cutoff : {0.0, 0.95}) {
+                size_t reps = std::max(size_t(1), size_t(100000) / (target_len * candidates.size()));
+                if (!rd::jaro_length_filter(len, target_len, cutoff))
+                    reps = std::max(reps, size_t(1000000) / candidates.size());
                 std::vector<double> old, updated;
                 measure_cached(old_score, candidates, cutoff, reps, sink);
                 measure_cached(new_score, candidates, cutoff, reps, sink);
@@ -320,12 +326,31 @@ int main(int argc, char**)
         }
     check_shared_cache<char>(rng, 0);
     check_shared_cache<char32_t>(rng, 0x400);
+    // Wide, high-cardinality, disjoint and sparse matching alphabets.
+    correctness<char16_t>(rng, 0x1000);
+    for (size_t len : {size_t(65), size_t(128), size_t(256), size_t(512), size_t(2048)}) {
+        auto a = random_string<char32_t>(len, len * 4, rng, 0x10000);
+        auto b = random_string<char32_t>(len, len * 4, rng, 0x10000);
+        check(a, b);
+        check(b, a);
+        b = random_string<char32_t>(len, len * 4, rng, 0x80000);
+        check(a, b);
+        std::vector<uint64_t> x(a.begin(), a.end()), y(a.begin(), a.end());
+        for (size_t i = 0; i < x.size(); ++i) {
+            x[i] = (x[i] << 32) | i;
+            y[i] = x[i];
+        }
+        std::reverse(y.begin(), y.end());
+        check(x, y);
+    }
     std::cout << "Exact score comparisons passed: " << comparisons << '\n';
     if (argc > 1) return 0;
-    std::cout << "alphabet,length,distribution,cutoff,bitparallel_ns,indexed_ns,speedup,forced_index_ns,forced_speedup\n";
+    std::cout << "alphabet,length,distribution,cutoff,bitparallel_ns,indexed_ns,speedup,forced_index_ns,forced_speedup,threshold512_ns,threshold512_speedup\n";
     benchmark<char>("ASCII-26", rng, 65, 26);
     benchmark<char>("ASCII-2", rng, 65, 2);
     benchmark<char32_t>("Unicode-128", rng, 0x400, 128);
+    benchmark<char16_t>("UTF16-128", rng, 0x400, 128);
+    benchmark<char32_t>("Unicode-4096", rng, 0x10000, 4096);
     std::cout << "mode,alphabet,pattern_length,target_length,cutoff,bitparallel_ns,indexed_ns,speedup\n";
     benchmark_cached<char>("ASCII-26", rng, 65, 26);
     benchmark_cached<char32_t>("Unicode-128", rng, 0x400, 128);

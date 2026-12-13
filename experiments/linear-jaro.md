@@ -16,3 +16,7 @@ g++ -pthread -std=c++11 -O3 -DNDEBUG -march=native -ffp-contract=off -I. experim
 The workflow is for the fork's experiment branch only. Before submitting upstream, evaluate the crossover, cached construction/allocation costs, asymmetric lengths and regressions, and run the upstream test matrix. Remove the experiment-specific workflow from any upstream PR.
 
 The separate allocation executable counts calls to global new/new[] and total requested bytes for static comparisons, cached construction, and cached matching. These are allocation totals, not peak memory or retained size. The timed benchmark does not use this instrumentation. Asymmetric comparisons (1:8 and 4:1) are measured for both static and cached paths.
+
+## Third experiment
+
+Compact uint32_t position links (and head/cursor entries) replace size_t on the position path. The original path handles patterns that cannot be represented in 32 bits. The link array is allocated without redundant initialization; all entries are assigned in the reverse build pass. Allocation-heavy position matching is isolated in noinline helpers to reduce pressure on short/early-rejected comparisons. Candidate wider-element threshold is now 128; the benchmark retains explicit 65 and 512 variants. Additional workloads cover UTF-16, high-cardinality Unicode, sparse/disjoint matches and uint64_t values. Length-rejected timings run at least approximately one million comparisons per sample. The cached bit-vector fallback remains eager until the compact-index memory savings and fallback workloads have been measured.
