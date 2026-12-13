@@ -14,3 +14,5 @@ g++ -pthread -std=c++11 -O3 -DNDEBUG -march=native -ffp-contract=off -I. experim
 ```
 
 The workflow is for the fork's experiment branch only. Before submitting upstream, evaluate the crossover, cached construction/allocation costs, asymmetric lengths and regressions, and run the upstream test matrix. Remove the experiment-specific workflow from any upstream PR.
+
+The separate allocation executable counts calls to global new/new[] and total requested bytes for static comparisons, cached construction, and cached matching. These are allocation totals, not peak memory or retained size. The timed benchmark does not use this instrumentation. Asymmetric comparisons (1:8 and 4:1) are measured for both static and cached paths.

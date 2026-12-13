@@ -243,6 +243,32 @@ void benchmark_cached(const char* label, std::mt19937& rng, uint32_t offset, siz
                 std::sort(updated.begin(), updated.end());
                 std::cout << "cached," << label << ',' << len << ',' << target_len << ',' << cutoff
                           << ',' << old[3] << ',' << updated[3] << ',' << old[3] / updated[3] << '\n';
+                if (shape != 0) {
+                    auto old_static = [&](const std::basic_string<CharT>& b, double c) {
+                        return score<false>(a, b, c);
+                    };
+                    auto new_static = [&](const std::basic_string<CharT>& b, double c) {
+                        return score<true>(a, b, c);
+                    };
+                    old.clear();
+                    updated.clear();
+                    measure_cached(old_static, candidates, cutoff, reps, sink);
+                    measure_cached(new_static, candidates, cutoff, reps, sink);
+                    for (int trial = 0; trial < 7; ++trial) {
+                        if (trial % 2) {
+                            updated.push_back(measure_cached(new_static, candidates, cutoff, reps, sink));
+                            old.push_back(measure_cached(old_static, candidates, cutoff, reps, sink));
+                        } else {
+                            old.push_back(measure_cached(old_static, candidates, cutoff, reps, sink));
+                            updated.push_back(measure_cached(new_static, candidates, cutoff, reps, sink));
+                        }
+                    }
+                    std::sort(old.begin(), old.end());
+                    std::sort(updated.begin(), updated.end());
+                    std::cout << "static-asymmetric," << label << ',' << len << ',' << target_len
+                              << ',' << cutoff << ',' << old[3] << ',' << updated[3]
+                              << ',' << old[3] / updated[3] << '\n';
+                }
             }
         }
     }

@@ -20,7 +20,13 @@ jobs:
           g++ --version
           g++ -pthread -std=c++11 -O3 -DNDEBUG -march=native -ffp-contract=off -I. experiments/linear-jaro.cpp -o /tmp/jaro-bench
           /tmp/jaro-bench | tee jaro-results.csv
+      - name: Count allocations separately from timings
+        run: |
+          g++ -std=c++11 -O3 -DNDEBUG -march=native -I. experiments/linear-jaro-allocations.cpp -o /tmp/jaro-allocations
+          /tmp/jaro-allocations | tee jaro-allocations.csv
       - uses: actions/upload-artifact@v4
         with:
           name: linear-jaro-native-results
-          path: jaro-results.csv
+          path: |
+            jaro-results.csv
+            jaro-allocations.csv
