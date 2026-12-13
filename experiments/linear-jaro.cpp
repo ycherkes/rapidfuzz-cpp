@@ -127,7 +127,7 @@ void correctness(std::mt19937& rng, uint32_t offset)
 template <bool Indexed, typename CharT>
 double measure(const std::vector<std::basic_string<CharT>>& a,
                const std::vector<std::basic_string<CharT>>& b,
-               double cutoff, size_t reps, volatile double& sink, size_t wide_threshold = 128)
+               double cutoff, size_t reps, volatile double& sink, size_t wide_threshold = 1024)
 {
     const auto start = std::chrono::steady_clock::now();
     double sum = 0;
@@ -354,4 +354,6 @@ int main(int argc, char**)
     std::cout << "mode,alphabet,pattern_length,target_length,cutoff,bitparallel_ns,indexed_ns,speedup\n";
     benchmark_cached<char>("ASCII-26", rng, 65, 26);
     benchmark_cached<char32_t>("Unicode-128", rng, 0x400, 128);
+    benchmark_cached<char16_t>("UTF16-128", rng, 0x400, 128);
+    benchmark_cached<char32_t>("Unicode-4096", rng, 0x10000, 4096);
 }

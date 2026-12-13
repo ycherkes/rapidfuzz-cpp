@@ -284,11 +284,11 @@ static inline FlaggedCharsMultiword flag_similar_characters_block(const BlockPat
     return flagged;
 }
 
-// The second experiment found a crossover at 65-128 for wider symbols.
-// Keep 128 as a conservative candidate until the broader alphabet benchmarks
-// have passed. Compact links reserve UINT32_MAX as the end sentinel.
+// Static wide-symbol construction is expensive for high-cardinality inputs.
+// Keep a conservative threshold; cached matching amortizes construction.
+// Compact links reserve UINT32_MAX as the end sentinel.
 template <typename CharT>
-static inline bool jaro_use_position_index(size_t p, size_t t, size_t wide_threshold = 128)
+static inline bool jaro_use_position_index(size_t p, size_t t, size_t wide_threshold = 1024)
 {
     size_t threshold = sizeof(CharT) == 1 ? 65 : wide_threshold;
     return p >= threshold && t >= threshold &&
@@ -436,7 +436,7 @@ static inline size_t jaro_bounds(Range<InputIt1>& P, Range<InputIt2>& T)
 
 template <bool UsePositionIndex, typename InputIt1, typename InputIt2>
 static inline double jaro_similarity_impl(Range<InputIt1> P, Range<InputIt2> T, double score_cutoff,
-                                          size_t wide_threshold = 128)
+                                          size_t wide_threshold = 1024)
 {
     size_t P_len = P.size();
     size_t T_len = T.size();
@@ -564,7 +564,7 @@ struct JaroCachedPattern<CharT, true> {
     template <typename InputIt>
     explicit JaroCachedPattern(const Range<InputIt>& P) : bits(P)
     {
-        if (jaro_use_position_index<CharT>(P.size(), P.size()))
+        if (jaro_use_position_index<CharT>(P.size(), P.size(), 128))
             index = std::make_shared<JaroPositionIndex<CharT>>(P);
     }
 
@@ -580,7 +580,7 @@ private:
     FlaggedCharsMultiword flag_impl(const Range<InputIt1>& P, const Range<InputIt2>& T,
                                     size_t bound, std::true_type) const
     {
-        if (!index || !jaro_use_position_index<CharT>(P.size(), T.size()))
+        if (!index || !jaro_use_position_index<CharT>(P.size(), T.size(), 128))
             return flag_similar_characters_block(bits, P, T, bound);
         return flag_indexed(P, T, bound);
     }

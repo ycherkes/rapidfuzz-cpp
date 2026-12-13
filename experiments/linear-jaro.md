@@ -20,3 +20,7 @@ The separate allocation executable counts calls to global new/new[] and total re
 ## Third experiment
 
 Compact uint32_t position links (and head/cursor entries) replace size_t on the position path. The original path handles patterns that cannot be represented in 32 bits. The link array is allocated without redundant initialization; all entries are assigned in the reverse build pass. Allocation-heavy position matching is isolated in noinline helpers to reduce pressure on short/early-rejected comparisons. Candidate wider-element threshold is now 128; the benchmark retains explicit 65 and 512 variants. Additional workloads cover UTF-16, high-cardinality Unicode, sparse/disjoint matches and uint64_t values. Length-rejected timings run at least approximately one million comparisons per sample. The cached bit-vector fallback remains eager until the compact-index memory savings and fallback workloads have been measured.
+
+## Fourth experiment
+
+The third run exposed static high-cardinality regressions at 128 and 256 and near-match regressions at 512. Restore a conservative static wide-element threshold of 1024 (on post-prefix lengths), while retaining 128 for cached wide elements because construction is amortized. Add cached UTF-16 and high-cardinality workloads to validate that separate threshold. Byte dispatch remains unchanged. This deliberately avoids a per-call alphabet sampling heuristic until evidence warrants its cost.
